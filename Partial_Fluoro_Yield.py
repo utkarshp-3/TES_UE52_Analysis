@@ -21,7 +21,22 @@ Workflow
    regardless; only the chosen ones are displayed.
 6. A summary of the run is printed at the end.
 
+Step scans and fly scans
+------------------------
+Both kinds of scanN.npz written by the TES preprocessor are accepted.
+  - Step scan : I0 / TEY are taken from scanN_bld.npz (as before).
+  - Fly scan  : scanN.npz contains extra arrays 'dwell_time', 'i0', 'tey'
+                (one value per incident-energy bin). These are used directly,
+                scanN_bld.npz is not needed, and the counts are divided by
+                dwell_time, so maps and PFY are in counts per second.
+                (In a fly scan the time spent per energy bin is not constant.)
+Step and fly scans are not averaged together: scans of the other type than
+the first loaded scan are skipped and reported.
+If scans cover slightly different incident-energy ranges (common for repeated
+fly scans), they are cut to the energy range they all share before averaging.
+
 Original author: utkarshprakash (2026-01-21)
+Fly-scan support added 2026-12.
 """
 
 import os
@@ -32,7 +47,7 @@ import matplotlib.pyplot as plt
 trapz = getattr(np, "trapezoid", None) or np.trapz
 
 # Folder containing all scans
-folder_path = '/Users/utkarshprakash/Documents/Phd/Beamtime/Data/TES Beamtime/How_to_process_tesdata/Kushal_Sample0/Processed'
+folder_path = '/Users/utkarshprakash/Documents/Phd/Projects/JPH-Mn/MnBPY/L3/Processed/'
 
 
 # ==========================================================
@@ -80,6 +95,34 @@ def save_columns(path, x, cols, header):
     np.savetxt(path, np.column_stack([x, *cols]), header=header)
 
 
+INVALID_READING = 1e30   # Keithley overflow / "no reading" values (9.9e37)
+
+
+def get_array(npz, name, position):
+    """Read an array by name; fall back to its position (old files)."""
+    if name in npz.files:
+        return np.asarray(npz[name])
+    return np.asarray(npz[npz.files[position]])
+
+
+def fill_invalid(x, y):
+    """Replace overflow / NaN readings by interpolation from the valid ones."""
+    y = np.asarray(y, dtype=float).copy()
+    bad = ~np.isfinite(y) | (np.abs(y) > INVALID_READING)
+    if bad.any() and (~bad).sum() >= 2:
+        y[bad] = np.interp(np.asarray(x)[bad], np.asarray(x)[~bad], y[~bad])
+    return y, int(bad.sum())
+
+
+def interp_columns(new_x, old_x, arr):
+    """Linear interpolation along the last axis of arr (rows = emission)."""
+    old_x = np.asarray(old_x)
+    j = np.clip(np.searchsorted(old_x, new_x) - 1, 0, len(old_x) - 2)
+    w = (new_x - old_x[j]) / (old_x[j + 1] - old_x[j])
+    w = np.clip(w, 0.0, 1.0)
+    return arr[..., j] * (1 - w) + arr[..., j + 1] * w
+
+
 def window_indices(y_coords, lo, hi):
     """Row indices of the PFY integration window (same logic as the original script)."""
     i_lo = int(np.clip(np.searchsorted(y_coords, lo), 0, len(y_coords) - 1))
@@ -119,6 +162,7 @@ scan_label = f"scans {start_xxx}–{end_xxx}"
 scans = []
 skipped = []          # list of (scan number, reason)
 reference_shape = None
+scan_mode = None      # 'step' or 'fly', set by the first loaded scan
 
 print("\n--- Loading scans ---")
 for xxx in range(start_xxx, end_xxx + 1):
@@ -129,48 +173,128 @@ for xxx in range(start_xxx, end_xxx + 1):
     if not os.path.exists(scan_path):
         skipped.append((xxx, f"RIXS file {tag}.npz missing"))
         continue
-    if not os.path.exists(bld_path):
-        skipped.append((xxx, f"beamline file {tag}_bld.npz missing"))
-        continue
 
     try:
         # ---- RIXS scan ----
         with np.load(scan_path) as data:
-            mono     = data[data.files[0]]
-            emission = data[data.files[1]]
-            counts   = data[data.files[2]]
+            mono     = get_array(data, "mono", 0)
+            emission = get_array(data, "emission", 1)
+            counts   = get_array(data, "counts", 2).astype(float)
+            is_fly   = "dwell_time" in data.files
+            if is_fly:
+                dwell   = np.asarray(data["dwell_time"], dtype=float)
+                i0_bin  = np.asarray(data["i0"], dtype=float) if "i0" in data.files else None
+                tey_bin = np.asarray(data["tey"], dtype=float) if "tey" in data.files else None
 
-        if reference_shape is None:
-            reference_shape = counts.shape
-        elif counts.shape != reference_shape:
-            skipped.append((xxx, f"shape mismatch {counts.shape} vs {reference_shape}"))
+        scan_type = "fly" if is_fly else "step"
+
+        if scan_mode is None:
+            scan_mode = scan_type
+        elif scan_type != scan_mode:
+            skipped.append((xxx, f"{scan_type} scan; this run is {scan_mode} scans "
+                                 f"(they can't be averaged together)"))
             continue
-
-        # ---- Beamline data ----
-        with np.load(bld_path) as bld:
-            i0_raw  = bld[bld.files[0]]
-            tey_raw = bld[bld.files[1]]
-            diode1  = bld[bld.files[2]]   # kept for reference, not used
-            sgm_en  = bld[bld.files[3]]
 
         x_values = mono[0, :].copy()
 
-        # ---- Put I0 and TEY on the mono energy axis ----
-        if len(i0_raw) != len(x_values):
-            i0  = np.interp(x_values, sgm_en, i0_raw)
-            tey = np.interp(x_values, sgm_en, tey_raw)
+        if is_fly:
+            # ---- Fly scan: per-bin I0 / TEY / dwell stored in scanN.npz ----
+            if i0_bin is None or tey_bin is None:
+                skipped.append((xxx, "fly scan without i0/tey in scan file "
+                                     "(re-run the preprocessor)"))
+                continue
+
+            i0,  n_bad_i0  = fill_invalid(x_values, i0_bin)
+            tey, n_bad_tey = fill_invalid(x_values, tey_bin)
+
+            # counts -> counts per second (dwell differs from bin to bin)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                counts = counts / dwell[None, :]
+            counts[~np.isfinite(counts)] = 0.0
+
+            # "raw beamline" = the per-bin values on the mono axis
+            sgm_en, i0_raw, tey_raw = x_values.copy(), i0.copy(), tey.copy()
+            note = f" (fly scan, dwell {dwell.min():.2f}–{dwell.max():.2f} s per bin"
+            note += f", {n_bad_i0} I0 bins filled)" if n_bad_i0 else ")"
+
         else:
-            i0  = i0_raw.copy()
-            tey = tey_raw.copy()
+            # ---- Step scan: beamline file, as before ----
+            if not os.path.exists(bld_path):
+                skipped.append((xxx, f"beamline file {tag}_bld.npz missing"))
+                continue
+
+            with np.load(bld_path) as bld:
+                i0_raw  = get_array(bld, "i0", 0)
+                tey_raw = get_array(bld, "tey", 1)
+                sgm_en  = get_array(bld, "sgm_en", 3)
+
+            # drop Keithley overflow readings (9.9e37), if any
+            i0_raw,  n_bad_i0 = fill_invalid(sgm_en, i0_raw)
+            tey_raw, _        = fill_invalid(sgm_en, tey_raw)
+            dwell = None
+
+            # ---- Put I0 and TEY on the mono energy axis ----
+            if len(i0_raw) != len(x_values):
+                i0  = np.interp(x_values, sgm_en, i0_raw)
+                tey = np.interp(x_values, sgm_en, tey_raw)
+            else:
+                i0  = i0_raw.copy()
+                tey = tey_raw.copy()
+
+            note = f" ({n_bad_i0} invalid I0 readings replaced)" if n_bad_i0 else ""
 
         scans.append(dict(num=xxx, tag=tag, energy=x_values, mono=mono,
-                          emission=emission, counts=counts,
+                          emission=emission, counts=counts, dwell=dwell,
                           i0_raw=i0_raw, tey_raw=tey_raw, sgm_en=sgm_en,
                           i0=i0, tey=tey, tey_i0=tey / i0))
-        print(f"Loaded {tag}")
+        print(f"Loaded {tag}{note}")
 
     except Exception as e:
         skipped.append((xxx, f"error while loading: {e}"))
+
+
+# ==========================================================
+# ==== PUT ALL SCANS ON ONE GRID ===========================
+# ==========================================================
+# Same shape for all scans -> nothing changes (old behaviour).
+# Otherwise: the emission axis must match; the incident-energy axis is cut
+# to the range shared by all scans, on the grid of the first scan.
+if scans and len({s["counts"].shape for s in scans}) > 1:
+
+    ref_em = scans[0]["emission"][:, 0]
+    keep = []
+    for s in scans:
+        em = s["emission"][:, 0]
+        if len(em) != len(ref_em) or not np.allclose(em, ref_em):
+            skipped.append((s["num"], "emission axis differs from first scan"))
+        else:
+            keep.append(s)
+    scans = keep
+
+    lo = max(s["energy"].min() for s in scans)
+    hi = min(s["energy"].max() for s in scans)
+    ref_x = scans[0]["energy"]
+    tol = 1e-6 * max(1.0, abs(hi))
+    common = ref_x[(ref_x >= lo - tol) & (ref_x <= hi + tol)]
+
+    if len(common) < 2:
+        raise RuntimeError("Scans share no common incident-energy range.")
+
+    print(f"\nScans have different incident-energy grids -> using the common range "
+          f"{common[0]:.3f}–{common[-1]:.3f} eV ({len(common)} points)")
+
+    for s in scans:
+        x = s["energy"]
+        s["counts"] = interp_columns(common, x, s["counts"])
+        for k in ("i0", "tey"):
+            s[k] = np.interp(common, x, s[k])
+        if s["dwell"] is not None:
+            s["dwell"] = np.interp(common, x, s["dwell"])
+        s["tey_i0"] = s["tey"] / s["i0"]
+        s["energy"] = common.copy()
+        s["mono"], s["emission"] = np.meshgrid(common, ref_em)
+        if scan_mode == "fly":
+            s["sgm_en"], s["i0_raw"], s["tey_raw"] = common.copy(), s["i0"].copy(), s["tey"].copy()
 
 
 def print_summary(window=None, n_rows=None, shown=None, n_png=0):
@@ -180,6 +304,9 @@ def print_summary(window=None, n_rows=None, shown=None, n_png=0):
     print(f" Scans requested : {start_xxx}–{end_xxx} ({n_req})")
     loaded_nums = ", ".join(str(s["num"]) for s in scans) or "none"
     print(f" Loaded          : {len(scans)}  ->  {loaded_nums}")
+    if scan_mode:
+        print(f" Scan type       : {scan_mode}"
+              + (" (counts divided by dwell time -> counts/s)" if scan_mode == "fly" else ""))
     print(f" Skipped         : {len(skipped)}")
     for num, reason in skipped:
         print(f"     scan {num}: {reason}")
@@ -197,6 +324,9 @@ def print_summary(window=None, n_rows=None, shown=None, n_png=0):
 if not scans:
     print_summary()
     raise RuntimeError("No valid scans loaded.")
+
+# Fly-scan maps are in counts per second (divided by dwell time)
+COUNTS_LABEL = "Counts / s" if scan_mode == "fly" else "Counts"
 
 
 # ==========================================================
@@ -233,7 +363,7 @@ print(f"Emission energy in data: {em_min:.2f} – {em_max:.2f} eV "
 
 preview = plt.figure(figsize=(8, 6))
 draw_rixs_map(preview.gca())
-preview.colorbar(preview.gca().collections[0], ax=preview.gca(), label="Counts")
+preview.colorbar(preview.gca().collections[0], ax=preview.gca(), label=COUNTS_LABEL)
 show_now()
 
 while True:
@@ -286,8 +416,14 @@ for s in scans:
                  x_values, [s["tey"], s["tey_i0"]], f"{E_HDR}   TEY_Raw   TEY_I0_Normalized")
     save_columns(os.path.join(indiv_folder, f"i0_interp_{tag}.txt"),
                  x_values, [s["i0"]], f"{E_HDR}   I0_Interpolated")
-    save_columns(os.path.join(indiv_folder, f"beamline_raw_{tag}.txt"),
-                 s["sgm_en"], [s["i0_raw"], s["tey_raw"]], "SGM_Energy(eV)   I0_Raw   TEY_Raw")
+    if s["dwell"] is not None:
+        # fly scan: per-bin beamline values + dwell time per bin
+        save_columns(os.path.join(indiv_folder, f"beamline_raw_{tag}.txt"),
+                     x_values, [s["i0_raw"], s["tey_raw"], s["dwell"]],
+                     f"{E_HDR}   I0_per_bin   TEY_per_bin   Dwell_time(s)")
+    else:
+        save_columns(os.path.join(indiv_folder, f"beamline_raw_{tag}.txt"),
+                     s["sgm_en"], [s["i0_raw"], s["tey_raw"]], "SGM_Energy(eV)   I0_Raw   TEY_Raw")
     # All columns in one file (handy for Origin)
     save_columns(os.path.join(indiv_folder, f"all_columns_{tag}.txt"),
                  x_values, [pfy_raw, pfy_i0, pfy_area, s["tey"], s["tey_i0"], s["i0"]],
@@ -394,7 +530,7 @@ draw_curves(axs[0, 0], "pfy_i0", "PFY / I0 (a.u.)", f"PFY (I0-norm) {pfy_tag}")
 draw_curves(axs[0, 1], "i0", "I0 (a.u.)", "I0", legend=False)
 draw_curves(axs[1, 0], "tey_i0", "TEY / I0 (a.u.)", "TEY (I0-norm)", legend=False)
 mesh = draw_rixs_map(axs[1, 1], window=(y_start, y_end))
-fig.colorbar(mesh, ax=axs[1, 1], label="Counts")
+fig.colorbar(mesh, ax=axs[1, 1], label=COUNTS_LABEL)
 fig.suptitle(f"Overview — {scan_label}", fontsize=14)
 finish(fig, "overview.png", show_overview)
 
@@ -413,7 +549,7 @@ single_plot("i0", "I0 (a.u.)", f"I0 — {scan_label}",
 # ---- Averaged RIXS map with PFY window (saved only) ----
 fig, ax = plt.subplots(figsize=(9, 7))
 mesh = draw_rixs_map(ax, window=(y_start, y_end))
-fig.colorbar(mesh, ax=ax, label="Counts")
+fig.colorbar(mesh, ax=ax, label=COUNTS_LABEL)
 finish(fig, "avg_rixs_map.png", False)
 
 
